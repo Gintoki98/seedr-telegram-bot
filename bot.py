@@ -329,16 +329,18 @@ async def files_view(sc: SeedrClient, key: str):
     for f in folders[:20]:
         buttons.append(
             [
-                Button.inline(f"📁 {f.name[:36]}", f"files:{f.id}"),
+                Button.inline(f"📁 {f.name[:28]}", f"files:{f.id}"),
                 Button.inline("📦 ZIP", f"zip:{f.id}"),
+                Button.inline("🔗", f"zlink:{f.id}"),
                 Button.inline("🗑", f"delcf:f:{f.id}"),
             ]
         )
     for f in files[:20]:
         buttons.append(
             [
-                Button.inline(f"📄 {f.name[:30]} ({human_size(f.size)})", f"info:{f.id}"),
+                Button.inline(f"📄 {f.name[:24]} ({human_size(f.size)})", f"info:{f.id}"),
                 Button.inline("⬇️", f"dl:{f.id}"),
+                Button.inline("🔗", f"link:{f.id}"),
                 Button.inline("🗑", f"delcf:x:{f.id}"),
             ]
         )
@@ -800,7 +802,7 @@ async def cb_file_info(event):
         f"Folder: {data.get('folder_path', data.get('folder_id', '?'))}\n"
         f"Updated: {data.get('last_update', '?')}",
         buttons=[
-            [Button.inline("⬇️ Download", f"dl:{file_id}")],
+            [Button.inline("⬇️ Download", f"dl:{file_id}"), Button.inline("🔗 Link", f"link:{file_id}")],
             [Button.inline("🗑 Delete", f"delcf:x:{file_id}")],
             [Button.inline("⬅️ Back", f"files:{data.get('folder_id', 'root')}")],
         ],
@@ -835,6 +837,50 @@ async def cb_zip(event):
     info = await sc.get_folder(folder_id)
     msg = await event.get_message()
     await send_folder_zip(sc, event.chat_id, int(folder_id), info.get("path", f"folder-{folder_id}"), msg)
+
+
+@client.on(events.CallbackQuery(pattern=r"^link:(\d+)$"))
+async def cb_file_link(event):
+    """Reply with a direct Seedr download URL for a single file."""
+    sc = await resolve_client(event)
+    if not sc:
+        return
+    file_id = txt(event.pattern_match.group(1))
+    try:
+        url, name = await sc.file_download_url(file_id)
+    except SeedrError as exc:
+        await event.answer(f"Error: {exc.reason}", alert=True)
+        return
+    await event.answer("Link ready")
+    await event.reply(
+        f"🔗 <b>{name}</b>\n<code>{url}</code>\n\n"
+        "<i>Direct Seedr link — valid for a few hours.</i>",
+        parse_mode="html",
+        link_preview=False,
+    )
+
+
+@client.on(events.CallbackQuery(pattern=r"^zlink:(\d+)$"))
+async def cb_folder_zip_link(event):
+    """Create the folder's ZIP in Seedr and reply with its direct URL."""
+    sc = await resolve_client(event)
+    if not sc:
+        return
+    folder_id = txt(event.pattern_match.group(1))
+    await event.answer("Creating archive…")
+    try:
+        info = await sc.get_folder(folder_id)
+        url = await sc.create_archive([int(folder_id)])
+    except SeedrError as exc:
+        await event.reply(f"❌ {exc.reason}")
+        return
+    name = info.get("path", f"folder-{folder_id}")
+    await event.reply(
+        f"🔗 <b>{name}.zip</b>\n<code>{url}</code>\n\n"
+        "<i>Direct Seedr ZIP link — valid for a few hours.</i>",
+        parse_mode="html",
+        link_preview=False,
+    )
 
 
 # -------------------------------------------------------------- deleting
