@@ -1,0 +1,12 @@
+.venv/
+.git/
+__pycache__/
+*.pyc
+.env
+.env.*
+!.env.example
+users.json
+seedr_bot.session
+downloads/
+seedr-api-docs/
+*.log

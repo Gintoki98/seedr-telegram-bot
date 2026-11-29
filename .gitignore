@@ -1,0 +1,16 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# Secrets and local state — never commit these
+.env
+.env.*
+!.env.example
+users.json
+seedr_bot.session
+downloads/
+*.log
+
+# Offline reference docs (not part of the project)
+seedr-api-docs/
