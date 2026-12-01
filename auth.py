@@ -176,7 +176,8 @@ class SeedrAuth:
         entry.update(data)
         entry["obtained_at"] = time.time()
         await self.store.set(tg_id, entry)
-        self._clients.pop(tg_id, None)
+        # clients are bound to the token *provider*, not a static token, so a
+        # refresh needs no client replacement — every request re-reads it
         return data["access_token"]
 
     async def revoke(self, tg_id: int) -> None:

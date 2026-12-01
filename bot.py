@@ -32,6 +32,8 @@ from telethon.errors import MessageNotModifiedError
 
 from auth import SeedrAuth
 from db import Database, build_store
+from rss import RssWatcher, requeue_pending
+from rss_worker import RssQueueManager, to_chat_id
 from seedr_api import (
     SeedrClient,
     SeedrError,
@@ -59,6 +61,12 @@ SEEDR_OAUTH_CLIENT_SECRET = os.environ.get("SEEDR_OAUTH_CLIENT_SECRET", "").stri
 DOWNLOAD_DIR = Path(os.environ.get("DOWNLOAD_DIR", "downloads"))
 DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
+# --- RSS auto-download (needs DATABASE_URL; disabled with a warning otherwise) ---
+RSS_FEED_URL = os.environ.get("RSS_FEED_URL", "https://nyaa.si/?page=rss")
+RSS_POLL_INTERVAL = int(os.environ.get("RSS_POLL_INTERVAL_SECONDS", "300"))
+RSS_TASK_TIMEOUT = int(os.environ.get("RSS_TASK_TIMEOUT_SECONDS", str(3 * 3600)))
+RSS_SPACE_MARGIN = int(os.environ.get("RSS_SPACE_SAFETY_MARGIN_BYTES", str(200 * 1024 * 1024)))
+
 logging.basicConfig(
     level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
 )
@@ -69,6 +77,15 @@ owner_client = SeedrClient(SEEDR_TOKEN) if SEEDR_TOKEN else None
 
 # built in main() so the token store can open its (Postgres) pool first
 auth: SeedrAuth | None = None
+rss_manager: RssQueueManager | None = None
+rss_watcher: RssWatcher | None = None
+
+
+class _RssConfig:
+    """Settings the RSS worker reads (kept out of the worker module's globals)."""
+
+    task_timeout = RSS_TASK_TIMEOUT
+    space_safety_margin = RSS_SPACE_MARGIN
 
 client = TelegramClient("seedr_bot", TG_API_ID, TG_API_HASH)
 
@@ -166,16 +183,21 @@ def progress_cb(msg, label: str, phase: str):
     return cb
 
 
-async def resolve_client(event) -> SeedrClient | None:
-    """The Seedr client for whoever sent this message.
-
-    Priority: their own /login account → (owner only) the PAT bot account.
-    """
-    tg = event.sender_id
-    if auth and await auth.is_logged_in(tg):
-        return await auth.client_for(tg)
-    if owner_client and OWNER_ID is not None and tg == OWNER_ID:
+async def client_for_user(tg_id: int) -> SeedrClient | None:
+    """The Seedr client for a Telegram user id: their own /login account, or
+    the owner PAT when the id matches OWNER_ID. None when not connected."""
+    if auth and await auth.is_logged_in(tg_id):
+        return await auth.client_for(tg_id)
+    if owner_client and OWNER_ID is not None and tg_id == OWNER_ID:
         return owner_client
+    return None
+
+
+async def resolve_client(event) -> SeedrClient | None:
+    """The Seedr client for whoever sent this message (with a login prompt)."""
+    sc = await client_for_user(event.sender_id)
+    if sc:
+        return sc
     await event.reply(
         "🔐 You're not connected to a Seedr account yet.\n"
         "Use /login to connect your own — it takes about 20 seconds.",
@@ -417,7 +439,11 @@ async def cmd_help(event):
         "/tasks — active torrent tasks\n"
         "/quota — storage usage\n"
         "/magnet <link> — add a magnet\n"
-        "Sending a magnet link or a .torrent file works too.",
+        "Sending a magnet link or a .torrent file works too.\n\n"
+        "<b>Auto-download from the nyaa RSS</b>\n"
+        "/watch <code>[ASW] Mushoku Tensei</code> — watch an encoder (+optional title)\n"
+        "/watches — your rules · /unwatch <id> — remove one\n"
+        "/rss — queue status",
         parse_mode="html",
     )
 
@@ -490,6 +516,199 @@ async def cmd_files(event):
         await event.reply(f"❌ {exc.reason}")
         return
     await event.reply(text, buttons=buttons, parse_mode="html", link_preview=False)
+
+
+# ------------------------------------------------------------------ rss
+
+RSS_STATUS_LABELS = {
+    "pending": "⏳ queued",
+    "waiting_login": "🔐 waiting for your /login",
+    "waiting_space": "💾 waiting for space in Seedr",
+    "waiting_queue": "🎯 Seedr queue full (retrying)",
+    "adding_torrent": "➕ adding torrent to Seedr",
+    "downloading_seedr": "⬇️ downloading in Seedr",
+    "uploading_telegram": "📤 uploading to Telegram",
+    "done": "✅ delivered",
+    "error": "❌ error",
+}
+
+
+def _looks_like_chat(token: str) -> bool:
+    """Distinguish a chat id/@username from an episode number at the end of
+    a title: ids are @usernames, negative (-100...), or long positive numbers."""
+    if token.startswith("@"):
+        return True
+    if token.lstrip("-").isdigit():
+        return token.startswith("-") or len(token.lstrip("-")) >= 7
+    return False
+
+
+def _parse_watch_args(raw: str):
+    """`/watch Encoder | Title [chat]` / `/watch Encoder [chat]`
+
+    Returns (encoder, title, chat) or None when nothing usable. The optional
+    trailing chat id/@username overrides the current chat as upload target.
+    """
+    raw = raw.strip()
+    chat = None
+    if "|" in raw:
+        encoder_part, rest = raw.split("|", 1)
+        encoder = encoder_part.strip()
+        rest = rest.strip()
+        if rest:
+            tokens = rest.rsplit(" ", 1)
+            if len(tokens) == 2 and _looks_like_chat(tokens[1]):
+                rest, chat = tokens[0], tokens[1]
+        title = rest
+    else:
+        tokens = raw.rsplit(" ", 1)
+        if len(tokens) == 2 and _looks_like_chat(tokens[1]):
+            encoder, chat = tokens[0].strip(), tokens[1]
+        else:
+            encoder = raw
+        title = ""
+    return (encoder, title, chat) if encoder else None
+
+
+async def _chat_label(chat_id) -> str:
+    try:
+        entity = await client.get_entity(to_chat_id(chat_id))
+        return getattr(entity, "title", None) or getattr(entity, "username", None) or str(chat_id)
+    except Exception:
+        return str(chat_id)
+
+
+@client.on(events.NewMessage(pattern=r"^/watch(?:\s+(.+))?$"))
+async def cmd_watch(event):
+    if not allowed(event):
+        return
+    if not rss_manager:
+        await event.reply("⚠️ The RSS auto-download feature needs a database (set DATABASE_URL).")
+        return
+    raw = event.pattern_match.group(1)
+    parsed = _parse_watch_args(raw) if raw else None
+    if not parsed:
+        await event.reply(
+            "<b>Usage</b>\n"
+            "<code>/watch Encoder | Anime title</code> — only that anime from that encoder\n"
+            "<code>/watch Encoder</code> — everything from that encoder\n\n"
+            "The files land in <b>this chat</b>; add a chat id/@username at the end to "
+            "send them somewhere else:\n"
+            "<code>/watch ASW | Mushoku Tensei -1001234567890</code>\n\n"
+            "Titles look like <code>[ASW] Mushoku Tensei - 12 [1080p][ABCD1234].mkv</code>.",
+            parse_mode="html",
+        )
+        return
+    encoder, title, chat = parsed
+    target = chat or str(event.chat_id)
+    target_name = await _chat_label(target)
+    try:
+        rule_id = await rss_manager.db.add_rule(event.sender_id, encoder, title, target, target_name)
+    except Exception as exc:  # noqa: BLE001
+        log.exception("add_rule failed")
+        await event.reply(f"❌ Could not save the rule: {exc}")
+        return
+    if rule_id is None:
+        await event.reply("That rule already exists (same encoder, title and target).")
+        return
+    what = f"<code>[{encoder}]</code>" + (f" — <code>{title}</code>" if title else " — <b>everything</b> from this encoder")
+    await event.reply(
+        f"✅ Watching (id <code>{rule_id}</code>): {what}\n"
+        f"📤 Matches go to <b>{target_name}</b>.\n"
+        "The feed is checked every "
+        f"{RSS_POLL_INTERVAL // 60} minutes. /rss shows the queue.",
+        parse_mode="html",
+    )
+
+
+@client.on(events.NewMessage(pattern=r"^/watches$"))
+async def cmd_watches(event):
+    if not allowed(event):
+        return
+    if not rss_manager:
+        await event.reply("⚠️ The RSS auto-download feature needs a database (set DATABASE_URL).")
+        return
+    rules = await rss_manager.db.list_rules(event.sender_id)
+    if not rules:
+        await event.reply(
+            "No rules yet. Add one with /watch — e.g. "
+            "<code>/watch ASW | Mushoku Tensei</code>.",
+            parse_mode="html",
+        )
+        return
+    lines = ["📡 <b>Your auto-download rules</b>", ""]
+    for r in rules:
+        what = f"<code>[{r['encoder']}]</code>" + (f" <code>{r['title']}</code>" if r["title"] else " (all releases)")
+        lines.append(f"<code>{r['id']}</code> — {what}\n     📤 {r.get('target_name') or r['target_chat']}")
+    lines.append("")
+    lines.append("Remove one with <code>/unwatch <id></code>.")
+    await event.reply("\n".join(lines), parse_mode="html", link_preview=False)
+
+
+@client.on(events.NewMessage(pattern=r"^/unwatch(?:\s+(\d+))?$"))
+async def cmd_unwatch(event):
+    if not allowed(event):
+        return
+    if not rss_manager:
+        await event.reply("⚠️ The RSS auto-download feature needs a database (set DATABASE_URL).")
+        return
+    rule_id = txt(event.pattern_match.group(1)) if event.pattern_match.group(1) else None
+    if not rule_id:
+        await event.reply("Usage: <code>/unwatch <id></code> (see /watches)", parse_mode="html")
+        return
+    removed = await rss_manager.db.remove_rule(event.sender_id, int(rule_id))
+    await event.reply(
+        f"🗑 Rule <code>{rule_id}</code> removed." if removed
+        else f"No rule with id <code>{rule_id}</code>.",
+        parse_mode="html",
+    )
+
+
+@client.on(events.NewMessage(pattern=r"^/rss$"))
+async def cmd_rss(event):
+    if not allowed(event):
+        return
+    if not rss_manager:
+        await event.reply("⚠️ The RSS auto-download feature needs a database (set DATABASE_URL).")
+        return
+    items = await rss_manager.db.get_user_items(event.sender_id)
+    rules = await rss_manager.db.list_rules(event.sender_id)
+    if not rules:
+        await event.reply(
+            "You have no auto-download rules. Add one with /watch.",
+            buttons=[[Button.inline("➕ Add a rule", "noop")]],
+        )
+        return
+    active = [i for i in items if i["status"] not in ("done", "error")]
+    done = [i for i in items if i["status"] == "done"]
+    failed = [i for i in items if i["status"] == "error"]
+
+    lines = [
+        f"📡 <b>Auto-download</b> — {len(rules)} rule(s)",
+        f"⏳ in queue: {len(active)} · ✅ delivered: {len(done)} · ❌ failed: {len(failed)}",
+        "",
+    ]
+    for it in active[:12]:
+        label = RSS_STATUS_LABELS.get(it["status"], it["status"])
+        lines.append(f"<code>{it['id']}</code> {label}\n     {it['title'][:70]}")
+    if len(active) > 12:
+        lines.append(f"… and {len(active) - 12} more")
+    if failed:
+        lines.append("")
+        lines.append("<b>Recent failures</b>")
+        for it in failed[:5]:
+            reason = (it.get("error_message") or "").split("\n")[0][:80]
+            lines.append(f"<code>{it['id']}</code> {it['title'][:60]}")
+            if reason:
+                lines.append(f"     ↳ {reason}")
+    if not active and not failed:
+        lines.append("<i>Nothing queued — waiting for new releases.</i>")
+    await event.reply("\n".join(lines), parse_mode="html", link_preview=False)
+
+
+@client.on(events.CallbackQuery(pattern=r"^noop$"))
+async def cb_noop(event):
+    await event.answer()
 
 
 # ------------------------------------------------------------------- login
@@ -955,38 +1174,72 @@ async def cb_delete_cancel(event):
 # --------------------------------------------------------------------- main
 
 async def main():
-    global auth
+    global auth, rss_manager, rss_watcher
     attempt = 0
     store = None
-    while True:
-        attempt += 1
-        try:
-            if store is None:
-                store = await build_store()  # Postgres if DATABASE_URL is set, else users.json
-                auth = (
-                    SeedrAuth(SEEDR_OAUTH_CLIENT_ID, SEEDR_OAUTH_CLIENT_SECRET, store)
-                    if SEEDR_OAUTH_CLIENT_ID
-                    else None
-                )
-            await client.start(bot_token=TG_BOT_TOKEN)
-            me = await client.get_me()
-            log.info("Bot @%s is up (owner restriction: %s)", me.username, OWNER_ID or "none")
-            await client.run_until_disconnected()
-            break  # clean shutdown (e.g. Ctrl+C)
-        except (ConnectionError, OSError) as exc:
-            # transient network trouble: Telethon bails after N attempts — we restart it
-            log.warning("Telegram connection lost (%s); restarting (attempt %d)", exc, attempt + 1)
-            await asyncio.sleep(min(5 * attempt, 30))
-        except KeyboardInterrupt:
-            log.info("Shutting down")
-            break
-        finally:
-            if owner_client:
-                await owner_client.close()
-            if auth:
-                await auth.close()
-            if isinstance(store, Database):
-                await store.close()
+    stop_event = asyncio.Event()
+    rss_tasks: list[asyncio.Task] = []
+    try:
+        while True:
+            attempt += 1
+            try:
+                if store is None:
+                    store = await build_store()  # Postgres if DATABASE_URL is set, else users.json
+                    auth = (
+                        SeedrAuth(SEEDR_OAUTH_CLIENT_ID, SEEDR_OAUTH_CLIENT_SECRET, store)
+                        if SEEDR_OAUTH_CLIENT_ID
+                        else None
+                    )
+                    if isinstance(store, Database):
+                        rss_manager = RssQueueManager(
+                            store, client, auth, DOWNLOAD_DIR, _RssConfig()
+                        )
+                        rss_watcher = RssWatcher(
+                            store,
+                            RSS_FEED_URL,
+                            RSS_POLL_INTERVAL,
+                            on_match=rss_manager.enqueue,
+                        )
+                    else:
+                        log.warning("RSS auto-download disabled: set DATABASE_URL to enable it")
+
+                await client.start(bot_token=TG_BOT_TOKEN)
+                me = await client.get_me()
+                log.info("Bot @%s is up (owner restriction: %s)", me.username, OWNER_ID or "none")
+
+                if rss_watcher and not rss_tasks:
+                    await requeue_pending(store, rss_manager.enqueue)
+                    rss_tasks = [
+                        asyncio.create_task(rss_watcher.watch_loop(stop_event), name="rss-watch"),
+                        asyncio.create_task(
+                            rss_manager.reconcile_loop(stop_event), name="rss-reconcile"
+                        ),
+                    ]
+                    log.info("RSS auto-download active")
+
+                await client.run_until_disconnected()
+                break  # clean shutdown (e.g. Ctrl+C)
+            except (ConnectionError, OSError) as exc:
+                # transient network trouble: Telethon bails after N attempts — we restart it
+                log.warning("Telegram connection lost (%s); restarting (attempt %d)", exc, attempt + 1)
+                await asyncio.sleep(min(5 * attempt, 30))
+            except KeyboardInterrupt:
+                log.info("Shutting down")
+                break
+    finally:
+        stop_event.set()
+        for t in rss_tasks:
+            t.cancel()
+        if rss_tasks:
+            await asyncio.gather(*rss_tasks, return_exceptions=True)
+        if rss_manager:
+            await rss_manager.shutdown()
+        if owner_client:
+            await owner_client.close()
+        if auth:
+            await auth.close()
+        if isinstance(store, Database):
+            await store.close()
 
 
 if __name__ == "__main__":

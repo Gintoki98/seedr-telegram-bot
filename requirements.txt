@@ -3,3 +3,4 @@ aiohttp>=3.9
 python-dotenv>=1.0
 asyncpg>=0.29
 cryptg>=0.4
+feedparser>=6.0

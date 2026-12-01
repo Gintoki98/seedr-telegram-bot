@@ -183,6 +183,10 @@ class SeedrClient:
         data = await self._request("GET", f"/tasks/{task_id}")
         return self._parse_task(data.get("task", data))
 
+    async def get_task_contents(self, task_id: int | str) -> dict:
+        """Files produced by a (finished) task."""
+        return await self._request("GET", f"/tasks/{task_id}/contents")
+
     async def delete_task(self, task_id: int | str) -> dict:
         return await self._request("DELETE", f"/tasks/{task_id}", expect=(200, 204))
 

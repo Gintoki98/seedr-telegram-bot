@@ -61,6 +61,33 @@ Without `DATABASE_URL` the bot falls back to a local `users.json`.
 Set `DOWNLOAD_DIR` to a persistent path if you want temp download files to
 survive restarts (they are deleted right after sending anyway).
 
+## Auto-download from an RSS feed (nyaa)
+
+With `DATABASE_URL` set, the bot can watch an RSS feed and automatically pull
+matching releases through Seedr into Telegram:
+
+```
+/watch ASW                      # everything from encoder ASW
+/watch ASW | Mushoku Tensei     # only that anime from that encoder
+/watches                        # list your rules
+/unwatch <id>                   # remove a rule
+/rss                            # queue status
+```
+
+Releases are matched on the `[Encoder] Rest...` title format nyaas releases use
+(exact encoder, optional title substring). Each rule carries an **upload
+target**: the chat where `/watch` ran, or an explicit chat id/@username appended
+to the command (`/watch ASW | Mushoku Tensei -1001234567890`).
+
+For every match the bot adds the torrent to **your** Seedr account, waits for
+it to finish, streams each file to the target chat with a live progress
+message, **deletes the file from Seedr** (freeing space for the next release),
+and cleans up. Free accounts process one release at a time and retry while
+Seedr's queue is full. Interrupted items resume after a restart, and failures
+DM the rule owner. Files too large for Telegram ( > ~2 GB) fall back to a
+direct download link instead. Magnet-link and `.torrent`-link feed entries are
+both supported.
+
 ## Usage
 
 | You send | The bot does |
@@ -111,7 +138,9 @@ developer console and submit it for review.
 - `bot.py` — Telethon handlers, inline keyboards, download/upload pipeline
 - `seedr_api.py` — async Seedr API client (verified against the live API)
 - `auth.py` — OAuth 2.0 device-flow login + token-store interface
-- `db.py` — Postgres token store (with one-time `users.json` import)
+- `db.py` — Postgres token store + RSS tables (with one-time `users.json` import)
+- `rss.py` — feed poller + `[Encoder] Title` matcher
+- `rss_worker.py` — per-user auto-download queue (Seedr → Telegram → cleanup)
 - `e2e_test.py` — scripted smoke test that drives all flows against your chat
 - `Dockerfile` / `.dockerignore` — container build for Coolify
 - `.env` / `.env.example` — credentials
