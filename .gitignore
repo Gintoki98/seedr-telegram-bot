@@ -9,6 +9,7 @@ __pycache__/
 !.env.example
 users.json
 seedr_bot.session
+seedr_bot.session-journal
 downloads/
 *.log
 

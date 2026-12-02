@@ -1401,8 +1401,14 @@ async def main():
                 await client.run_until_disconnected()
                 break  # clean shutdown (e.g. Ctrl+C)
             except (ConnectionError, OSError) as exc:
-                # transient network trouble: Telethon bails after N attempts — we restart it
+                # transient network trouble: Telethon bails after N attempts — we restart it.
+                # Disconnect first: connect() spawns a new update-dispatch loop, and a
+                # stale one (blocked on a long deadline) would double-handle every update.
                 log.warning("Telegram connection lost (%s); restarting (attempt %d)", exc, attempt + 1)
+                try:
+                    await client.disconnect()
+                except Exception:
+                    pass
                 await asyncio.sleep(min(5 * attempt, 30))
             except KeyboardInterrupt:
                 log.info("Shutting down")
