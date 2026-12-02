@@ -61,6 +61,14 @@ CREATE TABLE IF NOT EXISTS rss_queue (
     UNIQUE (tg_id, guid)
 );
 CREATE INDEX IF NOT EXISTS rss_queue_tg_status_idx ON rss_queue (tg_id, status);
+
+-- Per-user RSS preferences (currently: the default upload channel).
+CREATE TABLE IF NOT EXISTS rss_settings (
+    tg_id               BIGINT PRIMARY KEY,
+    default_target      TEXT NOT NULL DEFAULT '',
+    default_target_name TEXT NOT NULL DEFAULT '',
+    updated_at          DOUBLE PRECISION NOT NULL
+);
 """
 
 
@@ -249,8 +257,46 @@ class Database:
                 time.time(),
             )
 
+    # -------------------------------------------------------------- rss settings
+
+    async def get_settings(self, tg_id: int) -> Optional[dict]:
+        async with self.pool.acquire() as conn:
+            row = await conn.fetchrow("SELECT * FROM rss_settings WHERE tg_id = $1", tg_id)
+        return dict(row) if row else None
+
+    async def set_default_target(self, tg_id: int, target: str, name: str = "") -> None:
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                """
+                INSERT INTO rss_settings (tg_id, default_target, default_target_name, updated_at)
+                VALUES ($1, $2, $3, $4)
+                ON CONFLICT (tg_id) DO UPDATE SET
+                    default_target = EXCLUDED.default_target,
+                    default_target_name = EXCLUDED.default_target_name,
+                    updated_at = EXCLUDED.updated_at
+                """,
+                tg_id,
+                target,
+                name,
+                time.time(),
+            )
+
+    async def clear_default_target(self, tg_id: int) -> None:
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                "UPDATE rss_settings SET default_target = '', default_target_name = '',"
+                " updated_at = $2 WHERE tg_id = $1",
+                tg_id,
+                time.time(),
+            )
+
     async def import_json_store(self, path: Path) -> int:
-        """One-time migration from the legacy users.json file."""
+        """One-time migration from the legacy users.json file.
+
+        Imports ONLY users that don't exist yet: Seedr rotates refresh tokens,
+        so overwriting a live row with an old snapshot would replay a used
+        refresh token and get the whole token family revoked.
+        """
         if not path.exists():
             return 0
         try:
@@ -260,6 +306,8 @@ class Database:
         count = 0
         for tg_id, entry in store.items():
             try:
+                if await self.get(int(tg_id)) is not None:
+                    continue
                 await self.set(int(tg_id), entry)
                 count += 1
             except (ValueError, TypeError):

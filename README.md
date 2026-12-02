@@ -69,6 +69,8 @@ matching releases through Seedr into Telegram:
 ```
 /watch ASW                      # everything from encoder ASW
 /watch ASW | Mushoku Tensei     # only that anime from that encoder
+/watchbulk                      # add many rules: encoder once, then titles, /end
+/setchannel <id|@chan>          # default upload channel for new rules
 /watches                        # list your rules
 /unwatch <id>                   # remove a rule
 /rss                            # queue status
@@ -76,8 +78,22 @@ matching releases through Seedr into Telegram:
 
 Releases are matched on the `[Encoder] Rest...` title format nyaas releases use
 (exact encoder, optional title substring). Each rule carries an **upload
-target**: the chat where `/watch` ran, or an explicit chat id/@username appended
-to the command (`/watch ASW | Mushoku Tensei -1001234567890`).
+target**, resolved in this order: an explicit chat id/@username appended to the
+command (`/watch ASW | Mushoku Tensei -1001234567890`) → your default channel
+from `/setchannel` → the chat where you ran the command.
+
+**Adding many rules at once** (`/watchbulk`): start the mode, send the encoder
+once, then send titles — one per message or several per message (one per line).
+`/end` creates every rule in one go, `/cancel` aborts. So a whole season of
+follows is three steps:
+
+```
+/watchbulk
+Erai-raws
+Frieren
+Apothecary Diaries
+/end
+```
 
 For every match the bot adds the torrent to **your** Seedr account, waits for
 it to finish, streams each file to the target chat with a live progress

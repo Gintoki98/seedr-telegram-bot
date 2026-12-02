@@ -187,6 +187,11 @@ async def client_for_user(tg_id: int) -> SeedrClient | None:
     """The Seedr client for a Telegram user id: their own /login account, or
     the owner PAT when the id matches OWNER_ID. None when not connected."""
     if auth and await auth.is_logged_in(tg_id):
+        try:
+            # refreshes when needed; a dead/rotated session drops the row
+            await auth.access_token(tg_id)
+        except SeedrError:
+            return None
         return await auth.client_for(tg_id)
     if owner_client and OWNER_ID is not None and tg_id == OWNER_ID:
         return owner_client
@@ -441,7 +446,9 @@ async def cmd_help(event):
         "/magnet <link> — add a magnet\n"
         "Sending a magnet link or a .torrent file works too.\n\n"
         "<b>Auto-download from the nyaa RSS</b>\n"
-        "/watch <code>[ASW] Mushoku Tensei</code> — watch an encoder (+optional title)\n"
+        "/watch <code>[ASW] Mushoku Tensei</code> — one rule (encoder +optional title)\n"
+        "/watchbulk — add many at once: send the encoder once, then titles, then /end\n"
+        "/setchannel <id|@chan> — default upload channel for new rules\n"
         "/watches — your rules · /unwatch <id> — remove one\n"
         "/rss — queue status",
         parse_mode="html",
@@ -532,6 +539,21 @@ RSS_STATUS_LABELS = {
     "error": "❌ error",
 }
 
+# in-progress /watchbulk sessions: tg_id -> {encoder, titles, target, target_name}
+_bulk_sessions: dict[int, dict] = {}
+
+# messages that must NOT be swallowed as titles while in a bulk session
+_BULK_IGNORE_RE = re.compile(r"^/|^magnet:\?", re.IGNORECASE)
+
+
+def _bulk_capture_filter(e) -> bool:
+    """True when a message should be captured as a title/encoder in bulk mode."""
+    return bool(
+        e.raw_text
+        and not _BULK_IGNORE_RE.match(e.raw_text)
+        and getattr(e, "sender_id", None) in _bulk_sessions
+    )
+
 
 def _looks_like_chat(token: str) -> bool:
     """Distinguish a chat id/@username from an episode number at the end of
@@ -578,6 +600,18 @@ async def _chat_label(chat_id) -> str:
         return str(chat_id)
 
 
+async def _resolve_target(event, explicit: str | None) -> tuple[str, str]:
+    """Upload target for a rule: explicit chat > user default > current chat."""
+    if explicit:
+        return explicit, await _chat_label(explicit)
+    if rss_manager:
+        settings = await rss_manager.db.get_settings(event.sender_id)
+        if settings and settings.get("default_target"):
+            name = settings.get("default_target_name") or await _chat_label(settings["default_target"])
+            return settings["default_target"], name
+    return str(event.chat_id), await _chat_label(event.chat_id)
+
+
 @client.on(events.NewMessage(pattern=r"^/watch(?:\s+(.+))?$"))
 async def cmd_watch(event):
     if not allowed(event):
@@ -600,8 +634,7 @@ async def cmd_watch(event):
         )
         return
     encoder, title, chat = parsed
-    target = chat or str(event.chat_id)
-    target_name = await _chat_label(target)
+    target, target_name = await _resolve_target(event, chat)
     try:
         rule_id = await rss_manager.db.add_rule(event.sender_id, encoder, title, target, target_name)
     except Exception as exc:  # noqa: BLE001
@@ -621,6 +654,148 @@ async def cmd_watch(event):
     )
 
 
+@client.on(events.NewMessage(pattern=r"^/watchbulk(?:\s+(.+))?$"))
+async def cmd_watchbulk(event):
+    """Bulk rule entry: send the encoder once, then any number of titles."""
+    if not allowed(event):
+        return
+    if not rss_manager:
+        await event.reply("⚠️ The RSS auto-download feature needs a database (set DATABASE_URL).")
+        return
+    explicit = (event.pattern_match.group(1) or "").strip() or None
+    target, target_name = await _resolve_target(event, explicit)
+    _bulk_sessions[event.sender_id] = {
+        "encoder": None,
+        "titles": [],
+        "target": target,
+        "target_name": target_name,
+    }
+    await event.reply(
+        "📝 <b>Bulk watch mode</b>\n\n"
+        "1️⃣ Send the <b>encoder</b> (e.g. <code>ASW</code>)\n"
+        "2️⃣ Then send <b>titles</b> — one per message, or several per message "
+        "(one per line)\n"
+        "3️⃣ Send <code>/end</code> to create all the rules\n\n"
+        f"📤 Upload target: <b>{target_name}</b>\n"
+        "Send <code>/cancel</code> to abort.",
+        parse_mode="html",
+    )
+
+
+@client.on(events.NewMessage(func=_bulk_capture_filter))
+async def msg_bulk_capture(event):
+    """Capture titles (and the first message as the encoder) in bulk mode."""
+    session = _bulk_sessions.get(event.sender_id)
+    if not session or not allowed(event):
+        return
+    lines = [line.strip() for line in event.raw_text.strip().splitlines() if line.strip()]
+    if not lines:
+        return
+
+    if session["encoder"] is None:
+        session["encoder"] = lines[0]
+        titles = lines[1:]
+        reply = f"🎬 Encoder set to <code>[{session['encoder']}]</code>. Now send titles, then <code>/end</code>."
+        for t in titles:
+            if t not in session["titles"]:
+                session["titles"].append(t)
+        if titles:
+            reply += f"\n➕ {len(titles)} title(s) captured ({len(session['titles'])} total)."
+        await event.reply(reply, parse_mode="html")
+        return
+
+    added = 0
+    for line in lines:
+        if line not in session["titles"]:
+            session["titles"].append(line)
+            added += 1
+    await event.reply(
+        f"➕ {added} title(s) captured — {len(session['titles'])} total "
+        f"for <code>[{session['encoder']}]</code>. Send <code>/end</code> when done.",
+        parse_mode="html",
+    )
+
+
+@client.on(events.NewMessage(pattern=r"^/end$"))
+async def cmd_end(event):
+    """Finish a bulk session: create one rule per captured title."""
+    session = _bulk_sessions.pop(event.sender_id, None)
+    if not session or not allowed(event):
+        return
+    if not rss_manager:
+        return
+    if not session["encoder"]:
+        await event.reply("No encoder was set, so nothing was created. Use /watchbulk to start again.")
+        return
+    if not session["titles"]:
+        await event.reply("No titles were captured, so nothing was created. Use /watchbulk to start again.")
+        return
+
+    created, skipped = 0, 0
+    for title in session["titles"]:
+        rule_id = await rss_manager.db.add_rule(
+            event.sender_id, session["encoder"], title, session["target"], session["target_name"]
+        )
+        if rule_id:
+            created += 1
+        else:
+            skipped += 1
+    summary = f"✅ <b>{created}</b> rule(s) created for <code>[{session['encoder']}]</code>"
+    if skipped:
+        summary += f" · {skipped} already existed"
+    await event.reply(
+        f"{summary}\n📤 Upload target: <b>{session['target_name']}</b>\n"
+        "See them with /watches · the queue with /rss",
+        parse_mode="html",
+    )
+
+
+@client.on(events.NewMessage(pattern=r"^/cancel$"))
+async def cmd_cancel(event):
+    if _bulk_sessions.pop(event.sender_id, None):
+        await event.reply("🚫 Cancelled — no rules were created.")
+
+
+@client.on(events.NewMessage(pattern=r"^/setchannel(?:\s+(.+))?$"))
+async def cmd_setchannel(event):
+    """Set / show / clear the default upload channel for new rules."""
+    if not allowed(event):
+        return
+    if not rss_manager:
+        await event.reply("⚠️ The RSS auto-download feature needs a database (set DATABASE_URL).")
+        return
+    raw = (event.pattern_match.group(1) or "").strip()
+    if not raw:
+        settings = await rss_manager.db.get_settings(event.sender_id)
+        current = (settings or {}).get("default_target") or ""
+        if current:
+            name = (settings or {}).get("default_target_name") or current
+            await event.reply(
+                f"📤 Default upload channel: <b>{name}</b> (<code>{current}</code>)\n"
+                "Clear it with <code>/setchannel off</code>.",
+                parse_mode="html",
+            )
+        else:
+            await event.reply(
+                "📤 No default channel set — new rules upload to the chat where you "
+                "add them.\nSet one with <code>/setchannel -1001234567890</code> or "
+                "<code>/setchannel @mychannel</code>.",
+                parse_mode="html",
+            )
+        return
+    if raw.lower() in ("off", "none", "clear", "-"):
+        await rss_manager.db.clear_default_target(event.sender_id)
+        await event.reply("🧹 Default channel cleared — new rules upload to the chat you add them from.")
+        return
+    name = await _chat_label(raw)
+    await rss_manager.db.set_default_target(event.sender_id, raw, name)
+    await event.reply(
+        f"📤 Default upload channel set to <b>{name}</b> (<code>{raw}</code>).\n"
+        "New /watch and /watchbulk rules will use it unless you name another chat.",
+        parse_mode="html",
+    )
+
+
 @client.on(events.NewMessage(pattern=r"^/watches$"))
 async def cmd_watches(event):
     if not allowed(event):
@@ -629,14 +804,20 @@ async def cmd_watches(event):
         await event.reply("⚠️ The RSS auto-download feature needs a database (set DATABASE_URL).")
         return
     rules = await rss_manager.db.list_rules(event.sender_id)
+    settings = await rss_manager.db.get_settings(event.sender_id)
+    default_target = (settings or {}).get("default_target") or ""
     if not rules:
-        await event.reply(
-            "No rules yet. Add one with /watch — e.g. "
-            "<code>/watch ASW | Mushoku Tensei</code>.",
-            parse_mode="html",
-        )
+        hint = "Add one with /watch — e.g. <code>/watch ASW | Mushoku Tensei</code>."
+        if not default_target:
+            hint += "\nAdd many at once with /watchbulk, or set a default channel with /setchannel."
+        await event.reply(f"No rules yet.\n{hint}", parse_mode="html")
         return
     lines = ["📡 <b>Your auto-download rules</b>", ""]
+    if default_target:
+        lines.append(
+            f"📤 Default channel: <b>{(settings or {}).get('default_target_name') or default_target}</b>"
+        )
+        lines.append("")
     for r in rules:
         what = f"<code>[{r['encoder']}]</code>" + (f" <code>{r['title']}</code>" if r["title"] else " (all releases)")
         lines.append(f"<code>{r['id']}</code> — {what}\n     📤 {r.get('target_name') or r['target_chat']}")

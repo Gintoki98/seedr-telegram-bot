@@ -171,8 +171,10 @@ class SeedrClient:
         return await self._request("POST", "/tasks", data={"magnet": magnet})
 
     async def add_torrent_file(self, filename: str, content: bytes) -> dict:
+        """Upload a .torrent. The multipart field must be named `file` — the
+        obvious `torrent` name is rejected with no_torrent_passed."""
         form = aiohttp.FormData()
-        form.add_field("torrent", content, filename=filename, content_type="application/x-bittorrent")
+        form.add_field("file", content, filename=filename, content_type="application/x-bittorrent")
         return await self._request("POST", "/tasks", data=form)
 
     async def list_tasks(self) -> list[SeedrTask]:

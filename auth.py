@@ -83,6 +83,12 @@ class SeedrAuth:
         self.client_secret = client_secret
         self.store = store or TokenStore()
         self._clients: dict[int, SeedrClient] = {}
+        self._refresh_locks: dict[int, asyncio.Lock] = {}
+
+    def _lock(self, tg_id: int) -> asyncio.Lock:
+        if tg_id not in self._refresh_locks:
+            self._refresh_locks[tg_id] = asyncio.Lock()
+        return self._refresh_locks[tg_id]
 
     # ------------------------------------------------------------- oauth
 
@@ -161,24 +167,40 @@ class SeedrAuth:
                 return body
 
     async def refresh(self, tg_id: int) -> str:
-        """Refresh the stored token for a user; returns the new access token."""
-        entry = await self.store.get(tg_id)
-        refresh_token = (entry or {}).get("refresh_token")
-        if not refresh_token:
-            raise SeedrError(401, "not_logged_in")
-        data = await self._token_request(
-            {
-                "grant_type": "refresh_token",
-                "refresh_token": refresh_token,
-                "client_id": self.client_id,
-            }
-        )
-        entry.update(data)
-        entry["obtained_at"] = time.time()
-        await self.store.set(tg_id, entry)
-        # clients are bound to the token *provider*, not a static token, so a
-        # refresh needs no client replacement — every request re-reads it
-        return data["access_token"]
+        """Refresh the stored token for a user; returns the new access token.
+
+        Seedr rotates refresh tokens on every use: replaying an old one revokes
+        the whole token family, so refreshing is serialized per user and a
+        rejected refresh drops the stored row (the user must /login again).
+        """
+        async with self._lock(tg_id):
+            entry = await self.store.get(tg_id)
+            refresh_token = (entry or {}).get("refresh_token")
+            if not refresh_token:
+                raise SeedrError(401, "not_logged_in")
+            try:
+                data = await self._token_request(
+                    {
+                        "grant_type": "refresh_token",
+                        "refresh_token": refresh_token,
+                        "client_id": self.client_id,
+                    }
+                )
+            except SeedrError as exc:
+                # dead/rotated token: forget it so /login is offered again
+                await self.store.remove(tg_id)
+                self._clients.pop(tg_id, None)
+                raise SeedrError(
+                    exc.status,
+                    "Your Seedr session expired — send /login to reconnect.",
+                    exc.payload,
+                ) from exc
+            entry.update(data)
+            entry["obtained_at"] = time.time()
+            await self.store.set(tg_id, entry)
+            # clients are bound to the token *provider*, not a static token, so a
+            # refresh needs no client replacement — every request re-reads it
+            return data["access_token"]
 
     async def revoke(self, tg_id: int) -> None:
         """Revoke the user's token server-side and forget them locally."""
@@ -206,17 +228,18 @@ class SeedrAuth:
         return bool(entry and (entry.get("access_token") or entry.get("refresh_token")))
 
     async def access_token(self, tg_id: int) -> Optional[str]:
-        """Current access token for a user, refreshing when (nearly) expired."""
+        """Current access token for a user, refreshing when (nearly) expired.
+
+        Raises SeedrError when the refresh fails (the row is dropped by
+        refresh()), so callers can tell "not logged in" from "session dead".
+        """
         entry = await self.store.get(tg_id)
         if not entry:
             return None
         expires_in = entry.get("expires_in", 3600)
         obtained_at = entry.get("obtained_at", 0)
         if time.time() >= obtained_at + expires_in - 120:
-            try:
-                return await self.refresh(tg_id)
-            except SeedrError:
-                return None
+            return await self.refresh(tg_id)
         return entry.get("access_token")
 
     async def client_for(self, tg_id: int) -> Optional[SeedrClient]:
