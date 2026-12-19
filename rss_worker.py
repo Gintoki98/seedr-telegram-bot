@@ -190,9 +190,21 @@ class RssQueueManager:
                 already_added_folder = res["folder_id"]
             else:
                 # 4) wait for Seedr to finish downloading
-                task = await sc.wait_for_task(
-                    task_id, timeout=self.config.task_timeout, poll_interval=20
-                )
+                try:
+                    task = await sc.wait_for_task(
+                        task_id, timeout=self.config.task_timeout, poll_interval=20
+                    )
+                except SeedrError as exc:
+                    if exc.status != 404:
+                        raise
+                    # the task row vanished (reaped/merged) but the torrent may
+                    # have completed — find its task again by hash
+                    logger.warning("Task %s returned 404; looking it up by hash", task_id)
+                    task = await sc.find_task_by_hash(res.get("torrent_hash") or "")
+                    if task is None:
+                        raise SeedrError(
+                            404, "Seedr lost the task before it finished (no task with that hash)"
+                        ) from exc
                 if task.state == "error":
                     raise SeedrError(400, task.error or "the torrent failed in Seedr")
                 files = await self._task_files(sc, task)
@@ -202,9 +214,10 @@ class RssQueueManager:
                 raise SeedrError(400, "the release produced no files in Seedr")
 
             # 5) deliver each file, then delete it from Seedr
+            deliver_folder = already_added_folder or (task.folder if task else None)
             for f in files:
                 await self.db.update_item_status(item_id, "uploading_telegram")
-                await self._deliver(sc, item, f)
+                await self._deliver(sc, item, f, deliver_folder)
                 try:
                     await sc.delete_file(f["id"])
                     logger.info("Deleted file %s from Seedr (space freed)", f["id"])
@@ -295,14 +308,46 @@ class RssQueueManager:
         except SeedrError as exc:
             logger.debug("task contents failed (%s); falling back to folder listing", exc.reason)
         if task.folder:
-            _, files = await sc.list_folder(task.folder)
+            try:
+                _, files = await sc.list_folder(task.folder)
+            except SeedrError as exc:
+                logger.warning("Folder %s listing failed (%s)", task.folder, exc.reason)
+                return []
             return [
                 {"id": f.id, "name": f.name, "size": f.size, "is_video": f.is_video, "is_audio": f.is_audio}
                 for f in files
             ]
         return []
 
-    async def _deliver(self, sc, item, f: dict) -> None:
+    async def _file_url(self, sc, f: dict, folder_id) -> tuple[str, str] | None:
+        """Signed download URL for a file, healing stale ids.
+
+        File ids taken from a task-contents response can 404 (task reaped,
+        file already deleted by an earlier interrupted run, not yet
+        available). On a 404 the folder is re-listed and the file matched by
+        name; None means it's genuinely gone and should be skipped.
+        """
+        try:
+            return await sc.file_download_url(f["id"])
+        except SeedrError as exc:
+            if exc.status != 404:
+                raise
+            logger.warning("File %s 404ed; re-listing folder %s to find it", f["id"], folder_id)
+            if not folder_id:
+                return None
+            try:
+                _, files = await sc.list_folder(folder_id)
+            except SeedrError:
+                return None
+            match = next((x for x in files if x.name == f.get("name")), None)
+            if match is None:
+                return None
+            try:
+                return await sc.file_download_url(match.id)
+            except SeedrError:
+                return None
+
+    async def _deliver(self, sc, item, f: dict, folder_id=None) -> None:
         """Stream one file from Seedr into the rule's target chat."""
         # don't burn a delivery while Telegram is unreachable
         waited = False
@@ -335,7 +380,14 @@ class RssQueueManager:
         try:
             if size > MAX_TG_BYTES:
                 # too big for the bot: send the direct link instead
-                url, _ = await sc.file_download_url(f["id"])
+                resolved = await self._file_url(sc, f, folder_id)
+                if resolved is None:
+                    await msg.edit(
+                        f"⚠️ <b>{name}</b> is no longer available in Seedr; skipped.",
+                        parse_mode="html",
+                    )
+                    return
+                url, _ = resolved
                 await msg.edit(
                     f"⚠️ <b>{name}</b> is {human_size(size)} — too big for Telegram "
                     f"(bot limit ~2 GB). Direct link:\n<code>{url}</code>",
@@ -344,8 +396,26 @@ class RssQueueManager:
                 )
                 return
 
-            url, _ = await sc.file_download_url(f["id"])
-            await sc.download_url(url, tmp, on_progress=prog)
+            resolved = await self._file_url(sc, f, folder_id)
+            if resolved is None:
+                logger.warning("Skipping %s: gone from Seedr (404)", name)
+                await msg.edit(
+                    f"⚠️ <b>{name}</b> is no longer available in Seedr; skipped.",
+                    parse_mode="html",
+                )
+                return
+            url, _ = resolved
+            try:
+                await sc.download_url(url, tmp, on_progress=prog)
+            except SeedrError as exc:
+                if exc.status != 404:
+                    raise
+                # signed URL expired between resolving and downloading: retry once
+                logger.warning("Download URL for %s 404ed; retrying with a fresh one", name)
+                resolved = await self._file_url(sc, f, folder_id)
+                if resolved is None:
+                    raise
+                await sc.download_url(resolved[0], tmp, on_progress=prog)
 
             up = Throttler()
 

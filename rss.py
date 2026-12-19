@@ -43,6 +43,25 @@ USER_AGENT = (
     "+https://github.com/Gintoki98/seedr-telegram-bot)"
 )
 
+# Trackers attached to magnets built from the feed's info hash. The first is
+# nyaa's own; the rest are the long-standing public ones nyaa also lists.
+MAGNET_TRACKERS = [
+    "http://nyaa.tracker.wf:7777/announce",
+    "udp://open.stealth.si:80/announce",
+    "udp://tracker.opentrackr.org:1337/announce",
+    "udp://exodus.desync.com:6969/announce",
+    "udp://tracker.torrent.eu.org:451/announce",
+]
+
+
+def build_magnet(info_hash: str, title: str) -> str:
+    """magnet: URI from a torrent info hash + display name (+ trackers)."""
+    from urllib.parse import quote
+
+    parts = [f"magnet:?xt=urn:btih:{info_hash}", f"dn={quote(title)}"]
+    parts += [f"tr={quote(t)}" for t in MAGNET_TRACKERS]
+    return "&".join(parts)
+
 
 def parse_size_to_bytes(size_str: Optional[str]) -> int:
     if not size_str:
@@ -144,7 +163,14 @@ class RssWatcher:
                 if rule is None:
                     continue
 
-                torrent_url = entry.get("link", "") or guid
+                # Prefer a magnet built from the feed's info hash over the .torrent
+                # download URL: the magnet path proved far more reliable against
+                # Seedr than re-uploading .torrent files.
+                info_hash = entry.get("nyaa_infohash")
+                if info_hash:
+                    torrent_url = build_magnet(info_hash, title)
+                else:
+                    torrent_url = entry.get("link", "") or guid
                 size_bytes = parse_size_to_bytes(entry.get("nyaa_size") or entry.get("size"))
                 item_id = await self.db.enqueue_item(
                     tg_id=tg_id,

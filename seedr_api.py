@@ -189,6 +189,16 @@ class SeedrClient:
         """Files produced by a (finished) task."""
         return await self._request("GET", f"/tasks/{task_id}/contents")
 
+    async def find_task_by_hash(self, torrent_hash: str) -> Optional[SeedrTask]:
+        """Locate a task by torrent hash (used when a task id 404s)."""
+        if not torrent_hash:
+            return None
+        for t in await self.list_tasks():
+            payload = (t.raw or {}).get("torrent_payload") or {}
+            if payload.get("hash") == torrent_hash or (t.raw or {}).get("hash") == torrent_hash:
+                return t
+        return None
+
     async def delete_task(self, task_id: int | str) -> dict:
         return await self._request("DELETE", f"/tasks/{task_id}", expect=(200, 204))
 
