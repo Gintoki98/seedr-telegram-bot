@@ -43,6 +43,33 @@ def safe_name(name: str, limit: int = 80) -> str:
     return name[:limit]
 
 
+def pretty_filename(name: str, fallback: str = "file") -> str:
+    """A display filename for Telegram uploads.
+
+    Keeps the release's real name intact — spaces, brackets, hashes and all —
+    while stripping anything that would be unsafe as a single path component.
+    Very long names are shortened by UTF-8 bytes, preserving the extension.
+    """
+    name = str(name or "").replace("\\", "/").rsplit("/", 1)[-1].strip()
+    name = re.sub(r"[\x00-\x1f\x7f]+", " ", name)
+    name = _INVALID_CHARS_RE.sub("_", name).strip().rstrip(". ")
+    if not name:
+        return fallback
+
+    max_bytes = 200
+    if len(name.encode("utf-8")) <= max_bytes:
+        return name
+
+    stem, dot, ext = name.rpartition(".")
+    if not dot or not stem or len(ext.encode("utf-8")) > 32:
+        stem, ext = name, ""
+    else:
+        ext = dot + ext
+    budget = max(0, max_bytes - len(ext.encode("utf-8")))
+    stem = stem.encode("utf-8")[:budget].decode("utf-8", errors="ignore").rstrip(". ")
+    return f"{stem or fallback}{ext}"
+
+
 def to_chat_id(value) -> object:
     """Telethon treats an all-digit string as a phone number; force chat ids to int."""
     if isinstance(value, int):
@@ -366,7 +393,12 @@ class RssQueueManager:
             parse_mode="html",
             link_preview=False,
         )
-        tmp = self.download_dir / f"{uuid.uuid4().hex}_{safe_name(name)}"
+        # Telethon uses the on-disk basename as the Telegram filename, so keep
+        # the download in its own directory under its real (pretty) name.
+        display_name = pretty_filename(name, fallback=f"file_{f['id']}")
+        work_dir = self.download_dir / uuid.uuid4().hex
+        work_dir.mkdir(parents=True, exist_ok=False)
+        tmp = work_dir / display_name
         dl = Throttler()
 
         async def prog(done: int, total):
@@ -436,6 +468,10 @@ class RssQueueManager:
             await msg.delete()
         finally:
             tmp.unlink(missing_ok=True)
+            try:
+                work_dir.rmdir()
+            except OSError:
+                pass
 
 
 def normalize_file_entry(f: dict) -> dict:

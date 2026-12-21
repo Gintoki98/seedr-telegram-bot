@@ -33,7 +33,7 @@ from telethon.errors import MessageNotModifiedError
 from auth import SeedrAuth
 from db import Database, build_store
 from rss import RssWatcher, requeue_pending
-from rss_worker import RssQueueManager, to_chat_id
+from rss_worker import RssQueueManager, pretty_filename, to_chat_id
 from seedr_api import (
     SeedrClient,
     SeedrError,
@@ -110,11 +110,6 @@ def txt(value) -> str:
 
 def allowed(event) -> bool:
     return OWNER_ID is None or event.sender_id == OWNER_ID
-
-
-def safe_name(name: str, limit: int = 64) -> str:
-    name = re.sub(r"[^\w.\- ]+", "_", name).strip() or "file"
-    return name[:limit]
 
 
 def task_line(t: SeedrTask) -> str:
@@ -221,7 +216,11 @@ async def send_seedr_file(sc: SeedrClient, chat_id, file: SeedrFile, status_msg)
         return
 
     url, name = await sc.file_download_url(file.id)
-    tmp = DOWNLOAD_DIR / f"{uuid.uuid4().hex}_{safe_name(name)}"
+    # Telethon names the Telegram file after the on-disk basename, so keep the
+    # pretty name and put uniqueness in a per-download directory instead.
+    work_dir = DOWNLOAD_DIR / uuid.uuid4().hex
+    work_dir.mkdir(parents=True, exist_ok=False)
+    tmp = work_dir / pretty_filename(name, fallback=f"file_{file.id}")
     dl = Throttler()
 
     async def prog(done: int, total):
@@ -248,11 +247,17 @@ async def send_seedr_file(sc: SeedrClient, chat_id, file: SeedrFile, status_msg)
         await edit_status(status_msg, f"❌ Failed: {exc}")
     finally:
         tmp.unlink(missing_ok=True)
+        try:
+            work_dir.rmdir()
+        except OSError:
+            pass
 
 
 async def send_folder_zip(sc: SeedrClient, chat_id, folder_id: int, folder_name: str, status_msg):
     """Archive a folder in Seedr and send the ZIP to Telegram."""
-    tmp = DOWNLOAD_DIR / f"{uuid.uuid4().hex}_{safe_name(folder_name)}.zip"
+    work_dir = DOWNLOAD_DIR / uuid.uuid4().hex
+    work_dir.mkdir(parents=True, exist_ok=False)
+    tmp = work_dir / pretty_filename(f"{folder_name}.zip", fallback=f"folder_{folder_id}.zip")
     dl = Throttler()
     try:
         await edit_status(status_msg, f"📦 Creating ZIP archive of <b>{folder_name}</b> in Seedr…")
@@ -287,6 +292,10 @@ async def send_folder_zip(sc: SeedrClient, chat_id, folder_id: int, folder_name:
         await edit_status(status_msg, f"❌ Archive failed: {exc}")
     finally:
         tmp.unlink(missing_ok=True)
+        try:
+            work_dir.rmdir()
+        except OSError:
+            pass
 
 
 async def add_task_and_follow(sc: SeedrClient, chat_id, magnet: str, status_msg):
