@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import random
 import re
 import time
 import uuid
@@ -36,6 +37,12 @@ USER_AGENT = "Mozilla/5.0 (compatible; SeedrRssBot/1.0; +https://github.com/Gint
 _INVALID_CHARS_RE = re.compile(r'[\\/:*?"<>|]')
 MAX_TG_BYTES = 2 * 1024**3  # MTProto bot upload ceiling (4 GB with Premium)
 EDIT_INTERVAL = 4.0
+
+# Seedr sometimes answers a generic 500 (or 429/503) when the service is busy,
+# especially when several users add the same release around the same RSS poll.
+# These are worth retrying with backoff instead of failing the item outright.
+TRANSIENT_SEEDR_STATUSES = frozenset({408, 409, 425, 429, 500, 502, 503, 504})
+SEEDR_RETRY_ATTEMPTS = 8
 
 
 def safe_name(name: str, limit: int = 80) -> str:
@@ -104,6 +111,10 @@ class RssQueueManager:
         self.config = config
         self.queues: Dict[int, asyncio.Queue] = {}
         self.tasks: Dict[int, asyncio.Task] = {}
+        # Serialize torrent-add calls across all users: releasing one item per
+        # account is fine, but a burst of simultaneous adds for the same new
+        # episode is the pattern most likely to trip Seedr 429/500 responses.
+        self._add_slot = asyncio.Semaphore(1)
 
     # ------------------------------------------------------------ lifecycle
 
@@ -146,6 +157,45 @@ class RssQueueManager:
         if self.tasks:
             await asyncio.gather(*self.tasks.values(), return_exceptions=True)
 
+    # ------------------------------------------------------------ seedr retry
+
+    @staticmethod
+    def _is_transient_seedr_error(exc: BaseException) -> bool:
+        if isinstance(exc, SeedrError):
+            return exc.status in TRANSIENT_SEEDR_STATUSES
+        return isinstance(exc, (OSError, aiohttp.ClientError))
+
+    async def _retry_seedr_call(self, label: str, factory, item_id: int | None = None, attempts: int = 4):
+        """Await ``factory()`` retrying transient Seedr/network failures."""
+        attempt = 0
+        while True:
+            try:
+                return await factory()
+            except (SeedrError, OSError, aiohttp.ClientError) as exc:
+                if isinstance(exc, SeedrError) and exc.status not in TRANSIENT_SEEDR_STATUSES:
+                    raise
+                attempt += 1
+                if attempt >= attempts:
+                    raise
+                delay = min(300, 10 * (2 ** (attempt - 1))) + random.uniform(0, 3)
+                logger.warning(
+                    "Seedr %s failed (attempt %s/%s): %s — retrying in %.0fs",
+                    label, attempt, attempts, exc, delay,
+                )
+                if item_id is not None:
+                    try:
+                        await self.db.update_item_status(item_id, "retrying_seedr")
+                    except Exception:
+                        logger.debug("Could not mark item %s as retrying_seedr", item_id)
+                await asyncio.sleep(delay)
+
+    def _get_add_slot(self) -> asyncio.Semaphore:
+        slot = getattr(self, "_add_slot", None)
+        if slot is None:
+            slot = asyncio.Semaphore(1)
+            self._add_slot = slot
+        return slot
+
     # --------------------------------------------------------------- worker
 
     async def _worker_loop(self, tg_id: int) -> None:
@@ -187,7 +237,7 @@ class RssQueueManager:
 
             # 2) room in the account
             await self.db.update_item_status(item_id, "waiting_space")
-            await self._wait_for_space(sc, item["size_bytes"])
+            await self._wait_for_space(sc, item["size_bytes"], item_id)
 
             # 3) add the torrent to Seedr (magnet link or .torrent file)
             await self.db.update_item_status(item_id, "adding_torrent")
@@ -208,7 +258,11 @@ class RssQueueManager:
                 # since deleted) — deliver straight from its folder
                 logger.info("Item %s already in Seedr (folder %s); skipping task tracking",
                             item_id, res["folder_id"])
-                _, files = await sc.list_folder(res["folder_id"])
+                _, files = await self._retry_seedr_call(
+                    "folder listing",
+                    lambda: sc.list_folder(res["folder_id"]),
+                    item_id=item_id,
+                )
                 files = [
                     {"id": f.id, "name": f.name, "size": f.size,
                      "is_video": f.is_video, "is_audio": f.is_audio}
@@ -218,8 +272,12 @@ class RssQueueManager:
             else:
                 # 4) wait for Seedr to finish downloading
                 try:
-                    task = await sc.wait_for_task(
-                        task_id, timeout=self.config.task_timeout, poll_interval=20
+                    task = await self._retry_seedr_call(
+                        "task polling",
+                        lambda: sc.wait_for_task(
+                            task_id, timeout=self.config.task_timeout, poll_interval=20
+                        ),
+                        item_id=item_id,
                     )
                 except SeedrError as exc:
                     if exc.status != 404:
@@ -284,10 +342,24 @@ class RssQueueManager:
 
     # -------------------------------------------------------------- helpers
 
-    async def _wait_for_space(self, sc, needed_bytes: int) -> None:
+    async def _wait_for_space(self, sc, needed_bytes: int, item_id: int | None = None) -> None:
         margin = self.config.space_safety_margin
         while True:
-            quota = await sc.get_quota()
+            if item_id is not None:
+                await self.db.update_item_status(item_id, "waiting_space")
+            try:
+                quota = await self._retry_seedr_call(
+                    "quota lookup", lambda: sc.get_quota(), item_id=item_id, attempts=4
+                )
+            except (SeedrError, OSError, aiohttp.ClientError) as exc:
+                if isinstance(exc, SeedrError) and exc.status not in TRANSIENT_SEEDR_STATUSES:
+                    raise
+                logger.warning(
+                    "Quota lookup still failing for item %s (%s); waiting 60s and retrying",
+                    item_id, exc,
+                )
+                await asyncio.sleep(60)
+                continue
             free = quota["limit"] - quota["used"]
             if free >= needed_bytes + margin:
                 return
@@ -307,28 +379,52 @@ class RssQueueManager:
 
     def _is_queue_full(self, exc: SeedrError) -> bool:
         payload = exc.payload or {}
-        return exc.status == 413 and "queue_full" in str(payload.get("reason_phrase", ""))
+        reason = payload.get("reason_phrase", "") if isinstance(payload, dict) else ""
+        return exc.status == 413 and "queue_full" in f"{reason} {exc.reason}"
 
     async def _add_source_with_retry(self, sc, source, kind: str, item_id: int) -> dict:
         """Add a magnet or .torrent bytes to Seedr; returns the raw response.
-        Free accounts get 413 queue_full_added_to_wishlist when a torrent is
-        already active — wait and retry instead of failing the item."""
+
+        * Free accounts get 413 queue_full_added_to_wishlist while a torrent is
+          active — wait and retry (indefinitely, as before).
+        * Transient Seedr/network failures (500, 429, 503, timeouts…) get
+          bounded exponential retries instead of failing the item on the
+          first busy response. Add calls are serialized across users via a
+          single slot, so a new episode matched by several testers does not
+          burst Seedr with simultaneous adds.
+        """
+        transient_attempts = 0
         while True:
             try:
-                if kind == "magnet":
-                    return await sc.add_magnet(source)
-                return await sc.add_torrent_file("release.torrent", source)
-            except SeedrError as exc:
-                if not self._is_queue_full(exc):
+                async with self._get_add_slot():
+                    if kind == "magnet":
+                        return await sc.add_magnet(source)
+                    return await sc.add_torrent_file("release.torrent", source)
+            except (SeedrError, OSError, aiohttp.ClientError) as exc:
+                if isinstance(exc, SeedrError) and self._is_queue_full(exc):
+                    await self.db.update_item_status(item_id, "waiting_queue")
+                    logger.info("Seedr queue full; retrying item %s in 60s", item_id)
+                    await asyncio.sleep(60)
+                    continue
+                if not self._is_transient_seedr_error(exc):
                     raise
-                await self.db.update_item_status(item_id, "waiting_queue")
-                logger.info("Seedr queue full; retrying item %s in 60s", item_id)
-                await asyncio.sleep(60)
+                transient_attempts += 1
+                if transient_attempts >= SEEDR_RETRY_ATTEMPTS:
+                    raise
+                delay = min(300, 15 * (2 ** (transient_attempts - 1))) + random.uniform(0, 3)
+                logger.warning(
+                    "Seedr add failed for item %s (attempt %s/%s): %s — retrying in %.0fs",
+                    item_id, transient_attempts, SEEDR_RETRY_ATTEMPTS, exc, delay,
+                )
+                await self.db.update_item_status(item_id, "retrying_seedr")
+                await asyncio.sleep(delay)
 
     async def _task_files(self, sc, task) -> list:
         """Files produced by a finished task (endpoint first, folder as fallback)."""
         try:
-            data = await sc.get_task_contents(task.id)
+            data = await self._retry_seedr_call(
+                "task contents", lambda: sc.get_task_contents(task.id), attempts=4
+            )
             files = data.get("files", [])
             if files:
                 return [normalize_file_entry(f) for f in files]
@@ -336,9 +432,11 @@ class RssQueueManager:
             logger.debug("task contents failed (%s); falling back to folder listing", exc.reason)
         if task.folder:
             try:
-                _, files = await sc.list_folder(task.folder)
-            except SeedrError as exc:
-                logger.warning("Folder %s listing failed (%s)", task.folder, exc.reason)
+                _, files = await self._retry_seedr_call(
+                    "folder listing", lambda: sc.list_folder(task.folder), attempts=4
+                )
+            except (SeedrError, OSError, aiohttp.ClientError) as exc:
+                logger.warning("Folder %s listing failed (%s)", task.folder, exc)
                 return []
             return [
                 {"id": f.id, "name": f.name, "size": f.size, "is_video": f.is_video, "is_audio": f.is_audio}
@@ -355,7 +453,9 @@ class RssQueueManager:
         name; None means it's genuinely gone and should be skipped.
         """
         try:
-            return await sc.file_download_url(f["id"])
+            return await self._retry_seedr_call(
+                "file URL lookup", lambda: sc.file_download_url(f["id"]), attempts=4
+            )
         except SeedrError as exc:
             if exc.status != 404:
                 raise
@@ -363,15 +463,19 @@ class RssQueueManager:
             if not folder_id:
                 return None
             try:
-                _, files = await sc.list_folder(folder_id)
-            except SeedrError:
+                _, files = await self._retry_seedr_call(
+                    "folder listing", lambda: sc.list_folder(folder_id), attempts=4
+                )
+            except (SeedrError, OSError, aiohttp.ClientError):
                 return None
             match = next((x for x in files if x.name == f.get("name")), None)
             if match is None:
                 return None
             try:
-                return await sc.file_download_url(match.id)
-            except SeedrError:
+                return await self._retry_seedr_call(
+                    "file URL lookup", lambda: sc.file_download_url(match.id), attempts=4
+                )
+            except (SeedrError, OSError, aiohttp.ClientError):
                 return None
 
     async def _deliver(self, sc, item, f: dict, folder_id=None) -> None:
@@ -428,26 +532,41 @@ class RssQueueManager:
                 )
                 return
 
-            resolved = await self._file_url(sc, f, folder_id)
-            if resolved is None:
-                logger.warning("Skipping %s: gone from Seedr (404)", name)
-                await msg.edit(
-                    f"⚠️ <b>{name}</b> is no longer available in Seedr; skipped.",
-                    parse_mode="html",
-                )
-                return
-            url, _ = resolved
-            try:
-                await sc.download_url(url, tmp, on_progress=prog)
-            except SeedrError as exc:
-                if exc.status != 404:
-                    raise
-                # signed URL expired between resolving and downloading: retry once
-                logger.warning("Download URL for %s 404ed; retrying with a fresh one", name)
+            # A signed URL can expire (404) or Seedr's file server can answer a
+            # transient 5xx between resolving and downloading — re-resolve and
+            # retry a few times instead of failing the whole item.
+            last_exc: Exception | None = None
+            downloaded = False
+            for attempt in range(1, 4):
                 resolved = await self._file_url(sc, f, folder_id)
                 if resolved is None:
-                    raise
-                await sc.download_url(resolved[0], tmp, on_progress=prog)
+                    if last_exc is not None:
+                        raise last_exc
+                    logger.warning("Skipping %s: gone from Seedr (404)", name)
+                    await msg.edit(
+                        f"⚠️ <b>{name}</b> is no longer available in Seedr; skipped.",
+                        parse_mode="html",
+                    )
+                    return
+                url, _ = resolved
+                try:
+                    await sc.download_url(url, tmp, on_progress=prog)
+                    downloaded = True
+                    break
+                except (SeedrError, OSError, aiohttp.ClientError) as exc:
+                    last_exc = exc
+                    retryable = (
+                        isinstance(exc, SeedrError) and exc.status == 404
+                    ) or self._is_transient_seedr_error(exc)
+                    if not retryable or attempt == 3:
+                        raise
+                    logger.warning(
+                        "Download of %s failed (%s); retrying with a fresh URL (attempt %s/3)",
+                        name, exc, attempt + 1,
+                    )
+                    await asyncio.sleep(5 * attempt)
+            if not downloaded and last_exc is not None:  # pragma: no cover - defensive
+                raise last_exc
 
             up = Throttler()
 

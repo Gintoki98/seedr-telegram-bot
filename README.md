@@ -99,7 +99,9 @@ For every match the bot adds the torrent to **your** Seedr account, waits for
 it to finish, streams each file to the target chat with a live progress
 message, **deletes the file from Seedr** (freeing space for the next release),
 and cleans up. Free accounts process one release at a time and retry while
-Seedr's queue is full. Interrupted items resume after a restart, and failures
+Seedr's queue is full; transient Seedr 5xx/429 responses are retried with
+exponential backoff, and torrent-add calls are serialized across users to avoid
+bursts. Interrupted items resume after a restart, and failures
 DM the rule owner. Files too large for Telegram ( > ~2 GB) fall back to a
 direct download link instead. Magnet-link and `.torrent`-link feed entries are
 both supported.
@@ -114,6 +116,7 @@ both supported.
 | `/logout` | Revokes the tokens and disconnects |
 | `magnet:?xt=...` (or `/magnet <link>`) | Adds it to Seedr, then reports live progress until it finishes |
 | a `.torrent` file | Same, from the file |
+| `/dropbox <shared link>` (or just send the link) | Downloads the file/folder straight from Dropbox to the host and uploads it to Telegram — no Seedr account needed |
 | `/tasks` | Lists tasks with progress, delete buttons |
 | `/files` | Browses folders — open subfolders, download individual files (⬇️), get a 🔗 direct download link, 📦 ZIP a whole folder (or its 🔗 link), or 🗑 delete (with confirmation) |
 | `/quota` | Storage used/limit |
@@ -124,6 +127,10 @@ Downloads stream through the bot: Seedr → server → Telegram. Single files us
 and the resulting ZIP is sent. The 🔗 buttons return those same signed URLs so you can
 pull the file with any browser or download manager instead of through Telegram.
 Deletions use `DELETE /fs/file/{id}` and `DELETE /fs/folder/{id}`.
+
+Dropbox transfers (`extra.py`) bypass Seedr entirely: the host downloads the
+shared file (or a shared folder as .zip) and re-uploads it to Telegram,
+bounded to two concurrent transfers and Telegram's ~2 GB bot limit.
 
 ## User accounts
 
@@ -157,6 +164,7 @@ developer console and submit it for review.
 - `db.py` — Postgres token store + RSS tables (with one-time `users.json` import)
 - `rss.py` — feed poller + `[Encoder] Title` matcher
 - `rss_worker.py` — per-user auto-download queue (Seedr → Telegram → cleanup)
+- `extra.py` — Dropbox shared-link → host → Telegram transfers
 - `e2e_test.py` — scripted smoke test that drives all flows against your chat
 - `Dockerfile` / `.dockerignore` — container build for Coolify
 - `.env` / `.env.example` — credentials

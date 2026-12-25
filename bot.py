@@ -32,6 +32,7 @@ from telethon.errors import MessageNotModifiedError
 
 from auth import SeedrAuth
 from db import Database, build_store
+from extra import LINK_RE as DROPBOX_LINK_RE, register_dropbox
 from rss import RssWatcher, requeue_pending
 from rss_worker import RssQueueManager, pretty_filename, to_chat_id
 from seedr_api import (
@@ -110,6 +111,11 @@ def txt(value) -> str:
 
 def allowed(event) -> bool:
     return OWNER_ID is None or event.sender_id == OWNER_ID
+
+
+# Dropbox -> host -> Telegram (no Seedr involved). Uses the bot's own access
+# rule and the same ephemeral download directory as the other transfers.
+register_dropbox(client, is_allowed=allowed, temp_dir=str(DOWNLOAD_DIR))
 
 
 def task_line(t: SeedrTask) -> str:
@@ -453,7 +459,9 @@ async def cmd_help(event):
         "/tasks — active torrent tasks\n"
         "/quota — storage usage\n"
         "/magnet <link> — add a magnet\n"
-        "Sending a magnet link or a .torrent file works too.\n\n"
+        "Sending a magnet link or a .torrent file works too.\n"
+        "/dropbox <link> — download a Dropbox shared link straight to Telegram\n"
+        "  (or just send the link here; shared folders arrive as .zip)\n\n"
         "<b>Auto-download from the nyaa RSS</b>\n"
         "/watch <code>[ASW] Mushoku Tensei</code> — one rule (encoder +optional title)\n"
         "/watchbulk — add many at once: send the encoder once, then titles, then /end\n"
@@ -541,6 +549,7 @@ RSS_STATUS_LABELS = {
     "waiting_login": "🔐 waiting for your /login",
     "waiting_space": "💾 waiting for space in Seedr",
     "waiting_queue": "🎯 Seedr queue full (retrying)",
+    "retrying_seedr": "🔁 Seedr busy — retrying",
     "adding_torrent": "➕ adding torrent to Seedr",
     "downloading_seedr": "⬇️ downloading in Seedr",
     "uploading_telegram": "📤 uploading to Telegram",
@@ -560,6 +569,7 @@ def _bulk_capture_filter(e) -> bool:
     return bool(
         e.raw_text
         and not _BULK_IGNORE_RE.match(e.raw_text)
+        and not DROPBOX_LINK_RE.search(e.raw_text)
         and getattr(e, "sender_id", None) in _bulk_sessions
     )
 
